@@ -84,15 +84,15 @@ AI_METHOD_LABELS = {
 # =========================
 # PAGE CONFIG
 # =========================
-# Enforce the dark theme from the app itself. This keeps DataFrame/DataEditor
-# dark even when the user starts Streamlit from a directory that does not load
+# Enforce the light theme from the app itself. This keeps DataFrame/DataEditor
+# readable even when the user starts Streamlit from a directory that does not load
 # app4/.streamlit/config.toml.
 for option_name, option_value in {
-    "theme.base": "dark",
-    "theme.primaryColor": "#00E5FF",
-    "theme.backgroundColor": "#260007",
-    "theme.secondaryBackgroundColor": "#111C31",
-    "theme.textColor": "#F8FAFC",
+    "theme.base": "light",
+    "theme.primaryColor": "#2563EB",
+    "theme.backgroundColor": "#FFFFFF",
+    "theme.secondaryBackgroundColor": "#F8FAFC",
+    "theme.textColor": "#111827",
 }.items():
     try:
         st_config.set_option(option_name, option_value)
@@ -579,6 +579,165 @@ p, li, label, span, div, .stCaptionContainer, [data-testid="stMarkdownContainer"
         overflow-x:auto !important;
     }
     .method-card { min-height:auto; }
+}
+
+/* Light presentation theme. Layout, widget keys and workflow remain unchanged. */
+:root {
+    --bg0:#ffffff;
+    --bg1:#ffffff;
+    --surface:#ffffff;
+    --surface-soft:#f8fafc;
+    --border:#cbd5e1;
+    --text:#111827;
+    --text-strong:#0f172a;
+    --muted:#475569;
+    --primary:#2563eb;
+    --primary-2:#1d4ed8;
+}
+.stApp, [data-testid="stAppViewContainer"] {
+    background:#ffffff !important;
+    background-image:none !important;
+    color:#111827 !important;
+}
+[data-testid="stHeader"] { background:rgba(255,255,255,.96) !important; }
+h1, h2, h3, h4, h5, h6,
+p, li, label, span, div, .stCaptionContainer,
+[data-testid="stMarkdownContainer"] { color:#111827 !important; }
+.section-header, .project-meta-card, .status-item, .app-footer,
+[data-testid="metric-container"], [data-testid="stMetric"],
+[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stForm"] {
+    background:#ffffff !important;
+    border-color:#dbe3ee !important;
+    box-shadow:0 6px 18px rgba(15,23,42,.06) !important;
+}
+.section-header { border-left:4px solid #60a5fa !important; }
+.section-title, .project-meta-value, .status-value, .footer-value,
+.footer-title, .ai-console-title strong { color:#0f172a !important; }
+.section-caption, .project-meta-label, .status-label, .footer-label,
+.ai-console-subtitle, .method-name { color:#475569 !important; }
+.main-system-title {
+    background:#eff6ff !important;
+    border-left-color:#60a5fa !important;
+    color:#1e3a8a !important;
+}
+.method-card, .method-card.gemini, .method-card.kimi {
+    background:#ffffff !important;
+    box-shadow:0 8px 22px rgba(15,23,42,.07) !important;
+}
+.method-status { background:#f1f5f9 !important; color:#0f172a !important; }
+.method-detail, .training-empty {
+    background:#f8fafc !important;
+    border-color:#dbe3ee !important;
+    color:#334155 !important;
+}
+.method-detail b { color:#0f172a !important; }
+.app-build-id { background:#ffffff !important; color:#475569 !important; border-color:#cbd5e1 !important; }
+.stButton > button, .stDownloadButton > button {
+    background:#ffffff !important;
+    color:#1e3a8a !important;
+    border-color:#93c5fd !important;
+    box-shadow:0 2px 8px rgba(37,99,235,.08) !important;
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+    background:#eff6ff !important;
+    color:#1d4ed8 !important;
+}
+.stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
+    background:#2563eb !important;
+    color:#ffffff !important;
+    border-color:#2563eb !important;
+}
+[data-baseweb="input"], [data-baseweb="select"], [data-baseweb="textarea"],
+[data-baseweb="base-input"], [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+[data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+[data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
+[data-testid="stDateInput"] input, textarea, input {
+    background:#ffffff !important;
+    color:#111827 !important;
+    -webkit-text-fill-color:#111827 !important;
+    border-color:#cbd5e1 !important;
+}
+[data-baseweb="popover"] [role="listbox"], [data-baseweb="menu"] {
+    background:#ffffff !important;
+    color:#111827 !important;
+    border-color:#cbd5e1 !important;
+}
+[data-testid="stSelectbox"] [data-baseweb="select"] span,
+[data-testid="stSelectbox"] [data-baseweb="select"] div,
+[data-testid="stMultiSelect"] [data-baseweb="select"] span,
+[data-baseweb="popover"] [role="option"] {
+    color:#111827 !important;
+    -webkit-text-fill-color:#111827 !important;
+}
+[data-baseweb="popover"] [role="option"]:hover,
+[data-baseweb="popover"] [aria-selected="true"] { background:#dbeafe !important; }
+[data-testid="stFileUploaderDropzone"] {
+    background:#f8fafc !important;
+    border:1px dashed #60a5fa !important;
+    box-shadow:none !important;
+}
+[data-testid="stFileUploaderDropzone"] *,
+[data-testid="stFileUploaderDropzoneInstructions"] *,
+[data-testid="stFileUploaderDropzone"] small {
+    color:#334155 !important;
+    -webkit-text-fill-color:#334155 !important;
+}
+[data-testid="stFileUploaderDropzone"] button {
+    background:#dbeafe !important;
+    color:#1e3a8a !important;
+    -webkit-text-fill-color:#1e3a8a !important;
+    border-color:#93c5fd !important;
+}
+[data-testid="stDataFrame"], [data-testid="stDataEditor"] {
+    background:#ffffff !important;
+    border-color:#cbd5e1 !important;
+}
+[data-testid="stDataFrame"] *, [data-testid="stDataEditor"] * { color:#111827 !important; }
+[data-testid="stDataFrame"] div[role="columnheader"],
+[data-testid="stDataEditor"] div[role="columnheader"] {
+    color:#0f172a !important;
+    background:#eff6ff !important;
+}
+[data-testid="stDataFrame"] button, [data-testid="stDataEditor"] button,
+[data-testid="stElementToolbar"] button {
+    color:#1e3a8a !important;
+    background:#ffffff !important;
+    border-color:#93c5fd !important;
+}
+[data-testid="stAlert"] { background:#f8fafc !important; border-color:#cbd5e1 !important; }
+/* Preserve semantic status colors on the light canvas. */
+.status-pass, .pass, [data-status="PASS"] { color:#15803d !important; font-weight:800 !important; }
+.status-fail, .fail, [data-status="FAIL"] { color:#b91c1c !important; font-weight:800 !important; }
+@media (min-width:701px) {
+    .stTabs [data-baseweb="tab-list"], [data-testid="stTabs"] [role="tablist"] {
+        background:#ffffff !important;
+        background-image:none !important;
+        border-color:#dbe3ee !important;
+        box-shadow:8px 0 24px rgba(15,23,42,.08) !important;
+    }
+    .stTabs [data-baseweb="tab-list"]::after,
+    [data-testid="stTabs"] [role="tablist"]::after {
+        color:#475569 !important;
+        border-top-color:#dbe3ee !important;
+    }
+    .stTabs [data-baseweb="tab"], [data-testid="stTabs"] button[role="tab"] {
+        color:#111827 !important;
+        background:transparent !important;
+    }
+    .stTabs [data-baseweb="tab"]:hover,
+    [data-testid="stTabs"] button[role="tab"]:hover {
+        background:#eff6ff !important;
+        border-color:#bfdbfe !important;
+    }
+    .stTabs [aria-selected="true"] {
+        background:#dbeafe !important;
+        border-color:#93c5fd !important;
+        box-shadow:none !important;
+    }
+    .stTabs [aria-selected="true"] *, .stTabs [aria-selected="true"] p {
+        color:#1e3a8a !important;
+        font-weight:800 !important;
+    }
 }
 </style>
 """, unsafe_allow_html=True)
