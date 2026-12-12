@@ -142,7 +142,7 @@ st.markdown("""
 
 html, body, .stApp, [data-testid="stAppViewContainer"],
 [data-testid="stMarkdownContainer"], button, input, textarea, select,
-div, span, p, label {
+div, span:not([data-testid="stIconMaterial"]), p, label {
     font-family: 'Kanit', sans-serif !important;
 }
 
