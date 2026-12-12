@@ -32,6 +32,7 @@ class CGHAEForecaster:
             'reg_alpha': 0.1,
             'reg_lambda': 1.0,
             'random_state': 42,
+            'n_jobs': 1,
             'verbose': -1
         }
         self.models = {}
@@ -97,7 +98,7 @@ class CGHAEForecaster:
             # Freeze Weight Ratio (Validation Baseline)
             self.weights[p] = {'stl': 0.3, 'lgbm': 0.7}
 
-    def predict(self, province_history: pd.DataFrame, next_temperature: float, target_province: str, optional_exogenous: dict = None) -> float:
+    def predict(self, province_history: pd.DataFrame, next_temperature: float, target_province: str, optional_exogenous: dict = None, *, recursive: bool = False) -> float:
         """
         พยากรณ์ค่าเดือน T+1 โดยปราศจาก Leakage
         """
@@ -105,7 +106,7 @@ class CGHAEForecaster:
             raise ValueError(f"No trained artifact found for province: {target_province}")
             
         artifacts = self.models[target_province]
-        hist = artifacts['last_history'].copy()
+        hist = province_history.tail(15) if recursive else artifacts['last_history']
         
         # 1. สร้าง Next-Month Feature Row (Isolated Row)
         last_date = hist['Date'].max()
@@ -214,28 +215,33 @@ class GeminiCGHAEV1(ForecastMethod):
         history = _prepare_history(province_history, cutoff)
         forecaster = CGHAEForecaster()
         forecaster.train(history, cutoff, kwargs.get("optional_exogenous"))
-        return {
+        result = {
             "method_id": METHOD_ID,
             "method_name": METHOD_NAME,
             "province": str(history["Province"].iloc[0]),
             "train_cutoff": pd.Timestamp(history["Date"].iloc[-1]),
             "model": forecaster,
-            "metrics": _validation_metrics(history),
-            "validation_method": "expanding_window_latest_6",
         }
+        if kwargs.get("include_validation", True):
+            result["metrics"] = _validation_metrics(history)
+            result["validation_method"] = "expanding_window_latest_6"
+        return result
+
 
     def predict(self, artifact, province_history: pd.DataFrame, **kwargs) -> pd.DataFrame:
         if artifact.get("method_id") != METHOD_ID:
             raise ValueError("Artifact does not belong to CG-HAE-v1")
-        history = _prepare_history(province_history, artifact["train_cutoff"])
+        origin = pd.Timestamp(kwargs.get("forecast_origin", artifact["train_cutoff"]))
+        history = _prepare_history(province_history, origin)
         next_temperature = float(kwargs["next_temperature"])
         value = artifact["model"].predict(
             history,
             next_temperature,
             artifact["province"],
             kwargs.get("optional_exogenous"),
+            recursive=origin > artifact["train_cutoff"],
         )
-        forecast_month = pd.Timestamp(artifact["train_cutoff"]) + pd.DateOffset(months=1)
+        forecast_month = origin + pd.DateOffset(months=1)
         return pd.DataFrame([{
             "Method_ID": METHOD_ID,
             "Method_Name": METHOD_NAME,

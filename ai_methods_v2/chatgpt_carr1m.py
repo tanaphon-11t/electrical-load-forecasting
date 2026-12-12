@@ -417,6 +417,8 @@ def _canonical_predict(
     province_history: pd.DataFrame,
     next_temperature: float,
     optional_exogenous: Optional[pd.DataFrame] = None,
+    *,
+    forecast_origin=None,
 ) -> float:
     """
     Common interface:
@@ -445,9 +447,10 @@ def _canonical_predict(
 
     latest_date = df["Date"].max()
 
-    if latest_date != artifact.train_cutoff:
+    origin = artifact.train_cutoff if forecast_origin is None else forecast_origin
+    if latest_date != origin:
         raise ValueError(
-            f"Expected history through {artifact.train_cutoff.date()}, "
+            f"Expected history through {origin.date()}, "
             f"got {latest_date.date()}."
         )
 
@@ -599,15 +602,18 @@ class ChatGPTCARR1M(ForecastMethod):
         history = _prepare_history(province_history)
         history = history[history["Date"] <= cutoff].reset_index(drop=True)
         artifact = _canonical_train(history, cutoff, kwargs.get("optional_exogenous"))
-        return {
+        result = {
             "method_id": METHOD_ID,
             "method_name": METHOD_NAME,
             "province": artifact.province,
             "train_cutoff": artifact.train_cutoff,
             "model": artifact,
-            "metrics": _validation_metrics(history),
-            "validation_method": "expanding_window_latest_12",
         }
+        if kwargs.get("include_validation", True):
+            result["metrics"] = _validation_metrics(history)
+            result["validation_method"] = "expanding_window_latest_12"
+        return result
+
 
     def predict(
         self,
@@ -619,11 +625,13 @@ class ChatGPTCARR1M(ForecastMethod):
             raise ValueError("Artifact does not belong to CARR-1M")
         next_temperature = float(kwargs["next_temperature"])
         history = _prepare_history(province_history)
-        history = history[history["Date"] <= artifact["train_cutoff"]].reset_index(drop=True)
+        origin = pd.Timestamp(kwargs.get("forecast_origin", artifact["train_cutoff"]))
+        history = history[history["Date"] <= origin].reset_index(drop=True)
         value = _canonical_predict(
-            artifact["model"], history, next_temperature, kwargs.get("optional_exogenous")
+            artifact["model"], history, next_temperature, kwargs.get("optional_exogenous"),
+            forecast_origin=origin,
         )
-        forecast_month = pd.Timestamp(artifact["train_cutoff"]) + pd.DateOffset(months=1)
+        forecast_month = origin + pd.DateOffset(months=1)
         return pd.DataFrame([{
             "Method_ID": METHOD_ID,
             "Method_Name": METHOD_NAME,

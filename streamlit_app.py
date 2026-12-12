@@ -40,8 +40,10 @@ from io import BytesIO
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import os
 from pathlib import Path
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -56,9 +58,19 @@ from forecasting_engine import (
 )
 from ai_methods_v2.registry import METHOD_REGISTRY
 from benchmark import metric_summary
+from forecast_runs import (
+    annual_series,
+    forecast_cutoff,
+    forecast_range,
+    forecast_year,
+    historical_temperature,
+    read_run,
+    save_run,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 APP_FILE = Path(__file__).name
+FORECAST_RUN_DIR = Path(os.getenv("APP4_FORECAST_RUN_DIR", str(APP_DIR / "forecast_runs")))
 ENGINE_FILE = "forecasting_engine.py"
 EXPERIMENT_FILE = APP_DIR / "ผลทดลอง" / "ชุดข้อมูลและผลทดลองปัจจัยปฏิทิน_19จังหวัด_มค-มิย2026.xlsx"
 EXPECTED_PROVINCE_COUNT = 19
@@ -747,7 +759,7 @@ st.markdown(
     <style>
     div[data-testid="stElementContainer"]:has(.legacy-ui-hide-from-here),
     div[data-testid="stElementContainer"]:has(.legacy-ui-hide-from-here)
-      ~ div[data-testid="stElementContainer"] {
+      ~ div {
         display: none !important;
     }
     </style>
@@ -796,7 +808,7 @@ def clean_input_data(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"ไม่พบคอลัมน์: {missing}")
 
     df["Province"] = df["Province"].astype(str).str.strip()
-    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.to_period("M").dt.to_timestamp()
 
     df["Load_(kWh)"] = (
         df["Load_(kWh)"]
@@ -1108,41 +1120,6 @@ def summarize_ai_training(results_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def predict_ai_methods(
-    df: pd.DataFrame,
-    method_results: dict,
-    method_ids: list[str],
-    provinces: list[str],
-    temperatures: dict[str, float],
-) -> pd.DataFrame:
-    """Predict with already-trained method/province artifacts only."""
-    rows = []
-    for method_id in method_ids:
-        method_class = METHOD_REGISTRY[method_id]
-        for province in provinces:
-            artifact = method_results.get(method_id, {}).get(province)
-            if artifact is None:
-                raise ValueError(
-                    f"ไม่พบ trained result: {AI_METHOD_LABELS[method_id]} / {province}"
-                )
-            next_temperature = float(temperatures[province])
-            cutoff = pd.Timestamp(artifact["train_cutoff"])
-            history = df[
-                (df["Province"].astype(str).str.strip() == str(province).strip())
-                & (pd.to_datetime(df["Date"]) <= cutoff)
-            ].copy()
-            prediction = method_class().predict(
-                artifact,
-                history,
-                next_temperature=next_temperature,
-            )
-            row = prediction.iloc[0].to_dict()
-            row["Forecast_Month"] = pd.Timestamp(row["Forecast_Month"]).strftime("%Y-%m")
-            row["Run_At"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            rows.append(row)
-    return pd.DataFrame(rows)
-
-
 def merge_prediction_history(existing: pd.DataFrame, new_rows: pd.DataFrame) -> pd.DataFrame:
     """Keep one prediction per method/province/month without cross-method overwrite."""
     existing = existing.copy() if existing is not None else pd.DataFrame()
@@ -1173,7 +1150,7 @@ def calculate_method_accuracy(
     if missing:
         raise ValueError(f"ไฟล์ Actual ขาดคอลัมน์: {missing}")
     actual["Province"] = actual["Province"].astype(str).str.strip()
-    actual["Date"] = pd.to_datetime(actual["Date"], errors="coerce")
+    actual["Date"] = pd.to_datetime(actual["Date"], format="mixed", errors="coerce")
     actual["Forecast_Month"] = actual["Date"].dt.strftime("%Y-%m")
     actual["Actual_Load_kWh"] = pd.to_numeric(
         actual["Actual_Load_kWh"].astype(str).str.replace(",", "", regex=False),
@@ -1184,8 +1161,8 @@ def calculate_method_accuracy(
     ).copy()
     if actual.duplicated(["Province", "Forecast_Month"]).any():
         raise ValueError("Actual ต้องไม่ซ้ำใน Province + Forecast_Month")
-    if (actual["Actual_Load_kWh"] == 0).any():
-        raise ValueError("Actual_Load_kWh ต้องไม่เป็นศูนย์สำหรับ MAPE")
+    if not np.isfinite(actual["Actual_Load_kWh"]).all() or (actual["Actual_Load_kWh"] <= 0).any():
+        raise ValueError("Actual_Load_kWh ต้องเป็นตัวเลขที่มากกว่าศูนย์")
 
     predictions = predictions.copy()
     if "Method_ID" not in predictions.columns:
@@ -1199,14 +1176,11 @@ def calculate_method_accuracy(
     predictions = predictions.drop_duplicates(
         ["Method_ID", "Province", "Forecast_Month"], keep="last"
     )
-    method_keys = predictions[["Method_ID", "Method_Name"]].drop_duplicates()
-    expanded_actual = actual.merge(method_keys, how="cross")
     merged = predictions.merge(
-        expanded_actual[
-            ["Method_ID", "Province", "Forecast_Month", "Actual_Load_kWh"]
-        ],
-        on=["Method_ID", "Province", "Forecast_Month"],
+        actual[["Province", "Forecast_Month", "Actual_Load_kWh"]],
+        on=["Province", "Forecast_Month"],
         how="left",
+        validate="many_to_one",
     )
     merged["Error_%"] = (
         (merged["Actual_Load_kWh"] - merged["Predicted_Load_kWh"]).abs()
@@ -1215,7 +1189,7 @@ def calculate_method_accuracy(
     )
     merged["Accuracy_Status"] = np.where(
         merged["Error_%"].isna(),
-        "MISSING ACTUAL",
+        "รอข้อมูลจริง",
         np.where(merged["Error_%"] <= 10.0, "PASS", "FAIL"),
     )
 
@@ -1474,8 +1448,8 @@ def init_state():
         "uploaded_file_name": None,
         "dataset_source": None,
         "external_validation_editor_version": 0,
-        # Start with an empty workspace. Data should only appear after an upload.
-        "auto_load_default_dataset": False,
+        # A local preview can opt in to loading the bundled workbook.
+        "auto_load_default_dataset": os.getenv("APP4_LOAD_DEFAULT_DATASET") == "1",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -1497,6 +1471,7 @@ if (
         st.session_state.uploaded = True
         st.session_state.uploaded_file_hash = hashlib.md5(default_bytes).hexdigest()
         st.session_state.uploaded_file_name = default_dataset_path.name
+        st.session_state.dataset_source = "Dataset.xlsx จากโปรเจกต์"
         st.session_state.default_dataset_loaded = True
     except Exception as default_load_error:
         st.session_state.default_dataset_loaded = False
@@ -1517,7 +1492,7 @@ st.markdown(
 # Banner is retained behind a UI flag so it can be restored without changing assets.
 if SHOW_APP_BANNER:
     st.markdown('<div class="hero"><div class="hero-image">', unsafe_allow_html=True)
-    st.image(str(APP_DIR / "images" / "S__56598541.jpg"), use_column_width=True)
+    st.image(str(APP_DIR / "images" / "S__56598541.jpg"), width="stretch")
     st.markdown(
         """
         </div>
@@ -1543,7 +1518,7 @@ render_project_kpis()
 
 reset_spacer, reset_col = st.columns([9, 1])
 with reset_col:
-    if st.button("↻ Reset", help="ล้างข้อมูลและสถานะทั้งหมด", use_container_width=True):
+    if st.button("↻ Reset", help="ล้างข้อมูลที่เปิดและสถานะของเซสชัน", use_container_width=True):
         st.session_state.clear()
         # Without this flag the next rerun immediately reloads Dataset.xlsx,
         # making Reset appear to do nothing.
@@ -1587,6 +1562,9 @@ else:
 # TAB 1 UPLOAD
 # =========================
 with tab_upload:
+    if st.session_state.get("default_dataset_loaded") and not st.session_state.get("external_dataset_upload"):
+        preview_latest = st.session_state.df["Date"].max()
+        st.info(f"เปิด Dataset.xlsx จากโปรเจกต์แล้ว ข้อมูลจริงล่าสุด {preview_latest:%Y-%m}")
     if SHOW_TARGET_DEFINITION_NOTICE:
         st.info(
             f"📘 นิยามตัวแปรเป้าหมาย: {TARGET_DEFINITION_TH} "
@@ -2233,7 +2211,7 @@ with tab_train:
                             or trained_result.get("best_model_name")
                             or trained_result.get("model_name", "Unknown")
                         )
-                    automatic_rows.append(
+                        automatic_rows.append(
                             {
                                 "Method_ID": "legacy",
                                 "Method_Name": "Legacy Forecasting Engine",
@@ -2335,14 +2313,52 @@ with tab_train:
 with tab_predict:
     render_section_header(
         "Forecasting",
-        "เลือกจังหวัด ระบุอุณหภูมิ และพยากรณ์ E-Report Provincial Load Proxy เดือนถัดไป",
+        "พยากรณ์ E-Report Provincial Load Proxy ตามเดือนปลายทางหรือทั้งปี",
     )
 
     ai_store = st.session_state.get("ai_method_results", {})
     trained_ai_methods = [
         method_id for method_id in AI_METHOD_LABELS if ai_store.get(method_id)
     ]
-    if trained_ai_methods and st.session_state.df is not None:
+    mode = st.radio(
+        "รูปแบบพยากรณ์", ["พยากรณ์ทีละเดือน", "พยากรณ์ทั้งปี"],
+        horizontal=True, key="forecast_mode",
+    )
+    if mode == "พยากรณ์ทั้งปี":
+        data = st.session_state.df
+        if data is None or data.empty:
+            st.info("กรุณาอัปโหลดข้อมูลจริงและอุณหภูมิใน Data Import")
+        else:
+            years = list(range(int(data["Date"].dt.year.min()),
+                               max(2026, int(data["Date"].dt.year.max()) + 1) + 1))
+            year = st.selectbox("ปีที่ต้องการพยากรณ์", years, index=years.index(2026) if 2026 in years else len(years) - 1,
+                                key="annual_forecast_year")
+            st.caption("19 จังหวัด × 3 วิธี × 12 เดือน = 684 รายการเมื่อสร้างได้ครบทั้งปี")
+            st.caption("ใช้อุณหภูมิประมาณการจากข้อมูลในอดีตที่มี ณ เดือนตัดข้อมูลของแต่ละรอบ")
+            if year == 2026:
+                st.caption("ตัดข้อมูลจริงที่กันยายน 2026 และพยากรณ์ต่อเนื่อง ต.ค.–ธ.ค. รวม 171 รายการ")
+            if st.button("พยากรณ์ ม.ค.–ธ.ค.", key="run_annual_forecast", type="primary"):
+                progress = st.progress(0.0, text="กำลังฝึกโมเดลและพยากรณ์รายเดือน")
+                try:
+                    predictions = forecast_year(
+                        data, year, sorted(PROVINCE_COORDS),
+                        progress=lambda step, total, month: progress.progress(
+                            step / total, text=f"สร้างผลถึง {month} ({step}/{total})",
+                        ),
+                    )
+                    path = save_run(FORECAST_RUN_DIR, predictions)
+                    st.session_state["latest_forecast_run"] = path.name
+                    months_created = predictions["Forecast_Month"].nunique()
+                    st.success(f"บันทึกผล {months_created}/12 เดือน รวม {len(predictions)} รายการ")
+                    if months_created < 12:
+                        expected = pd.period_range(f"{year}-01", f"{year}-12", freq="M").astype(str)
+                        missing = expected.difference(predictions["Forecast_Month"])
+                        st.warning(f"เดือนที่ข้อมูลก่อนหน้าไม่พอสำหรับพยากรณ์: {', '.join(missing)}")
+                except Exception as exc:
+                    st.error(f"พยากรณ์ทั้งปีไม่สำเร็จ: {exc}")
+                finally:
+                    progress.empty()
+    elif trained_ai_methods and st.session_state.df is not None:
         st.subheader("🤖 AI Method Forecasting")
         selected_ai_methods = st.multiselect(
             "Forecasting Method",
@@ -2351,11 +2367,12 @@ with tab_predict:
             format_func=lambda method_id: AI_METHOD_LABELS[method_id],
             key="ai_forecast_methods",
         )
-        trained_provinces = sorted({
-            province
-            for method_id in selected_ai_methods
-            for province in ai_store.get(method_id, {})
-        })
+        trained_provinces = sorted(
+            set.intersection(*(set(ai_store[method]) for method in selected_ai_methods))
+        ) if selected_ai_methods else []
+        if selected_ai_methods and len(trained_provinces) != EXPECTED_PROVINCE_COUNT:
+            st.info(f"โมเดลที่เลือกพร้อมร่วมกัน {len(trained_provinces)}/{EXPECTED_PROVINCE_COUNT} จังหวัด")
+
         select_all_ai_provinces = st.checkbox(
             "Select All Provinces",
             key="ai_forecast_select_all_provinces",
@@ -2369,145 +2386,83 @@ with tab_predict:
             options=trained_provinces,
             key="ai_forecast_provinces",
         )
-        selection_signature = tuple(selected_ai_provinces)
-        if st.session_state.get("ai_forecast_selection_signature") != selection_signature:
-            st.session_state.ai_forecast_selection_signature = selection_signature
-            st.session_state.ai_temperature_fetch_message = None
-        temperature_rows = []
-        for province in selected_ai_provinces:
-            available_artifacts = [
-                ai_store[method_id].get(province) for method_id in selected_ai_methods
-                if ai_store.get(method_id, {}).get(province) is not None
-            ]
-            forecast_text = ""
-            if available_artifacts:
-                cutoff = pd.Timestamp(available_artifacts[0]["train_cutoff"])
-                forecast_text = (cutoff + pd.DateOffset(months=1)).strftime("%Y-%m")
-            temperature_rows.append({
-                "Province": province,
-                "Forecast_Month": forecast_text,
-                "Temperature_C": None,
-                "Temperature_Source": "รอดึงข้อมูล",
-                "Status": "รอดำเนินการ",
-            })
-
-        temperature_template = pd.DataFrame(temperature_rows)
-        stored_temperature_df = st.session_state.get(
-            "ai_forecast_temperature_df", pd.DataFrame()
-        )
-        if not stored_temperature_df.empty and not temperature_template.empty:
-            preserved_columns = [
-                "Province", "Forecast_Month", "Temperature_C",
-                "Temperature_Source", "Status",
-            ]
-            stored_temperature_df = stored_temperature_df[
-                [column for column in preserved_columns if column in stored_temperature_df.columns]
-            ]
-            temperature_template = temperature_template.drop(
-                columns=["Temperature_C", "Temperature_Source", "Status"]
-            ).merge(
-                stored_temperature_df,
-                on=["Province", "Forecast_Month"],
-                how="left",
-            )
-            temperature_template["Temperature_Source"] = (
-                temperature_template["Temperature_Source"].fillna("รอดึงข้อมูล")
-            )
-            temperature_template["Status"] = (
-                temperature_template["Status"].fillna("รอดำเนินการ")
-            )
-        st.session_state.ai_forecast_temperature_df = temperature_template
-
-        if st.button(
-            "🌡️ Get NASA Temperature for Selected Provinces",
-            key="get_ai_nasa_temperatures",
-        ):
+        if selected_ai_methods and selected_ai_provinces:
             try:
-                if not selected_ai_provinces:
-                    raise ValueError("กรุณาเลือก Province อย่างน้อย 1 จังหวัด")
-                forecast_months = temperature_template["Forecast_Month"].dropna().unique()
-                if len(forecast_months) != 1 or not str(forecast_months[0]):
-                    raise ValueError("Trained models ต้องมี Forecast_Month เดียวกัน")
-                forecast_month = pd.Timestamp(f"{forecast_months[0]}-01")
-                automatic_temperatures = get_all_automatic_temperatures(
-                    st.session_state.df,
-                    selected_ai_provinces,
-                    forecast_month,
-                )
-                populated_rows = []
-                for row in temperature_rows:
-                    temperature_value, temperature_source = automatic_temperatures[
-                        row["Province"]
-                    ]
-                    row["Temperature_C"] = temperature_value
-                    row["Temperature_Source"] = temperature_source
-                    row["Status"] = (
-                        "NASA SUCCESS"
-                        if temperature_source == "NASA POWER"
-                        else "FALLBACK USED"
+                cutoff = forecast_cutoff(ai_store, selected_ai_methods, selected_ai_provinces)
+                months = pd.period_range(cutoff.to_period("M") + 1, periods=12, freq="M")
+                st.caption(f"ใช้ข้อมูลจริงถึง {cutoff:%Y-%m}")
+                end_month = st.selectbox("เดือนปลายทาง", months.astype(str).tolist(),
+                                         key=f"ai_end_month_{cutoff:%Y%m}")
+                targets = pd.period_range(months[0], end_month, freq="M")
+                history = st.session_state.df.loc[st.session_state.df["Date"].le(cutoff)]
+                temperature_rows = []
+                for month in targets:
+                    for province in selected_ai_provinces:
+                        temp, source = historical_temperature(history, province, month.to_timestamp())
+                        temperature_rows.append({
+                            "Province": province, "Forecast_Month": str(month),
+                            "Temperature_C": temp, "Temperature_Source": source,
+                        })
+                if st.checkbox("ใช้อุณหภูมิ NASA POWER (ถ้ามี)"):
+                    signature = (
+                        st.session_state.get("uploaded_file_hash"), cutoff, end_month,
+                        tuple(selected_ai_provinces),
                     )
-                    populated_rows.append(row)
-                st.session_state.ai_forecast_temperature_df = pd.DataFrame(populated_rows)
-                st.session_state.ai_forecast_temperature_editor_version = (
-                    st.session_state.get("ai_forecast_temperature_editor_version", 0) + 1
+                    if st.button("ดึงอุณหภูมิ NASA POWER"):
+                        automatic = {}
+                        for month in targets:
+                            values = get_all_automatic_temperatures(
+                                history, selected_ai_provinces, month.to_timestamp()
+                            )
+                            automatic.update({(p, str(month)): value for p, value in values.items()})
+                        st.session_state["ai_nasa_temperatures"] = signature, automatic
+                    cached_signature, automatic = st.session_state.get(
+                        "ai_nasa_temperatures", (None, {})
+                    )
+                    if cached_signature == signature:
+                        for row in temperature_rows:
+                            temperature, source = automatic[row["Province"], row["Forecast_Month"]]
+                            if source == "NASA POWER":
+                                row.update(Temperature_C=temperature, Temperature_Source="NASA POWER T2M (available days 1–28)")
+                baseline = pd.DataFrame(temperature_rows)
+                editor_key = hashlib.sha256(baseline.to_csv(index=False).encode()).hexdigest()[:16]
+                edited = st.data_editor(
+                    baseline, hide_index=True, key=f"ai_temps_{editor_key}",
+                    disabled=["Province", "Forecast_Month", "Temperature_Source"],
                 )
-                fallback_count = sum(
-                    source != "NASA POWER"
-                    for _, source in automatic_temperatures.values()
-                )
-                st.session_state.ai_temperature_fetch_message = (
-                    f"Temperature พร้อม {len(populated_rows)}/{len(selected_ai_provinces)} จังหวัด | "
-                    f"NASA {len(populated_rows) - fallback_count} | Fallback {fallback_count}"
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"ดึง Temperature ไม่สำเร็จ: {exc}")
-
-        if st.session_state.get("ai_temperature_fetch_message"):
-            st.success(st.session_state.ai_temperature_fetch_message)
-        edited_ai_temperatures = st.data_editor(
-            st.session_state.ai_forecast_temperature_df,
-            use_container_width=True,
-            num_rows="fixed",
-            disabled=["Province", "Forecast_Month", "Temperature_Source", "Status"],
-            key=(
-                "ai_forecast_temperature_editor_"
-                f"{st.session_state.get('ai_forecast_temperature_editor_version', 0)}"
-            ),
-        )
-        st.session_state.ai_forecast_temperature_df = edited_ai_temperatures.copy()
-        if st.button("🔮 Forecast Selected AI Methods", key="predict_ai_methods"):
-            try:
-                if not selected_ai_methods or not selected_ai_provinces:
-                    raise ValueError("กรุณาเลือก Method และ Province")
-                if edited_ai_temperatures["Temperature_C"].isna().any():
-                    raise ValueError("กรุณาระบุ Temperature_C ให้ครบ")
-                temperature_map = {
-                    row["Province"]: float(row["Temperature_C"])
-                    for _, row in edited_ai_temperatures.iterrows()
-                }
-                ai_predictions = predict_ai_methods(
-                    st.session_state.df,
-                    ai_store,
-                    selected_ai_methods,
-                    selected_ai_provinces,
-                    temperature_map,
-                )
-                st.session_state.prediction_history = merge_prediction_history(
-                    st.session_state.prediction_history,
-                    ai_predictions,
-                )
-                st.success(f"AI Forecast สำเร็จ {len(ai_predictions)} รายการ")
-                st.dataframe(ai_predictions, use_container_width=True, hide_index=True)
+                st.caption("ค่าอุณหภูมิที่แก้ในตารางจะถูกบันทึกว่าระบุโดยผู้ใช้")
+                if st.button("🔮 Forecast Selected AI Methods", key="predict_ai_methods"):
+                    temperatures = {
+                        (row.Province, row.Forecast_Month): (
+                            row.Temperature_C,
+                            row.Temperature_Source if row.Temperature_C == baseline.iloc[i]["Temperature_C"]
+                            else "User supplied",
+                        )
+                        for i, row in enumerate(edited.itertuples(index=False))
+                    }
+                    predictions = forecast_range(
+                        st.session_state.df, ai_store, selected_ai_methods,
+                        selected_ai_provinces, end_month, temperatures,
+                    )
+                    path = save_run(FORECAST_RUN_DIR, predictions)
+                    st.session_state["latest_forecast_run"] = path.name
+                    st.session_state.prediction_history = merge_prediction_history(
+                        st.session_state.prediction_history, predictions,
+                    )
+                    st.success(f"บันทึกผลพยากรณ์ {len(predictions)} รายการแล้ว")
             except Exception as exc:
                 st.error(f"AI Forecast ไม่สำเร็จ: {exc}")
-        st.divider()
-        if not SHOW_ADVANCED_TOOLS:
-            st.markdown(
-                '<span class="legacy-ui-hide-from-here"></span>',
-                unsafe_allow_html=True,
-            )
+    elif st.session_state.df is not None:
+        st.info("กรุณาฝึกโมเดลในหน้า AI Training ก่อนใช้โหมดทีละเดือน")
+# Keep the legacy CSS marker scoped to its own container.
+with tab_predict, st.container():
+    if SHOW_ADVANCED_TOOLS:
         st.subheader("⚙️ Legacy Forecasting")
+    else:
+        st.markdown(
+            '<span class="legacy-ui-hide-from-here"></span>',
+            unsafe_allow_html=True,
+        )
 
     if not st.session_state.uploaded or st.session_state.df is None:
         st.warning("กรุณาอัปโหลดข้อมูลก่อน")
@@ -2762,113 +2717,146 @@ with tab_predict:
         if not st.session_state.prediction_history.empty:
             st.subheader("📌 ประวัติการ Predict")
             st.dataframe(st.session_state.prediction_history, use_container_width=True, height=550)
-# ==========================
-# TAB 5 ACCURACY CHECK
-# ==========================
-with tab_accuracy:
-    # ทำความสะอาดประวัติเดิมที่อาจถูกบันทึกซ้ำก่อนเพิ่มการป้องกันนี้
-    if not st.session_state.prediction_history.empty:
-        history_df = st.session_state.prediction_history.copy()
-        if {"Province", "Forecast_Month"}.issubset(history_df.columns):
-            st.session_state.prediction_history = merge_prediction_history(
-                pd.DataFrame(), history_df
+# Saved runs and annual chart
+with tab_predict:
+    saved_paths = sorted(FORECAST_RUN_DIR.glob("forecast-*.csv"),
+                         key=lambda path: path.stat().st_mtime, reverse=True)
+    saved_by_name = {path.name: path for path in saved_paths}
+    selected_run = pd.DataFrame()
+    active_archive = None
+    if saved_paths:
+        names = list(saved_by_name)
+        preferred = st.session_state.get("latest_forecast_run", names[0])
+        active_archive = st.selectbox(
+            "รอบพยากรณ์ที่บันทึกไว้", names,
+            index=names.index(preferred) if preferred in names else 0,
+            key=f"forecast_archive_{preferred}",
+        )
+        try:
+            path = saved_by_name[active_archive]
+            selected_run = read_run(path)
+            st.dataframe(selected_run, hide_index=True)
+            st.download_button("ดาวน์โหลดผลพยากรณ์ CSV", path.read_bytes(), file_name=path.name,
+                               mime="text/csv", key="forecast_run_download")
+        except Exception as exc:
+            st.error(f"เปิดรอบพยากรณ์ไม่ได้: {exc}")
+
+    data = st.session_state.df
+    if data is not None or not selected_run.empty:
+        chart_year = 2026
+        if mode == "พยากรณ์ทั้งปี":
+            chart_year = st.session_state.get("annual_forecast_year", 2026)
+        if not selected_run.empty and selected_run["Forecast_Month"].str[:4].nunique() == 1:
+            chart_year = int(selected_run["Forecast_Month"].iat[0][:4])
+        st.subheader(f"ค่าจริงและค่าพยากรณ์ปี {chart_year}")
+        provinces = set(selected_run.get("Province", []))
+        if data is not None:
+            provinces.update(data["Province"])
+        if provinces:
+            chart_province = st.selectbox("จังหวัดในกราฟ", sorted(provinces))
+            prior = st.multiselect(
+                "รอบพยากรณ์เดิมสำหรับกราฟ",
+                [name for name in saved_by_name if name != active_archive],
+                help="หากเดือนเดียวกันมีหลายรอบ กราฟใช้รอบที่เลือกแสดงด้านบนก่อน",
             )
-
-    render_section_header(
-        "Accuracy Check",
-        "อัปโหลด Actual Load (E-Report Proxy) เพื่อเทียบกับผลพยากรณ์และบันทึกประวัติ",
-    )
-
-    st.info(
-        "อัปโหลด Actual จาก Energy e-Report เพื่อเทียบกับผล Predict "
-        "คะแนนนี้วัดความแม่นยำภายในขอบเขต Proxy ไม่ใช่โหลดไฟฟ้ารวมของจังหวัด"
-    )
-
-    if st.session_state.prediction_history.empty:
-        st.warning("ยังไม่มี Prediction History กรุณา Predict ก่อน")
-    else:
-        st.subheader("📌 Prediction History")
-        st.dataframe(st.session_state.prediction_history, use_container_width=True, height=550)
-
-        # =========================
-        # ตัวอย่างไฟล์ Actual
-        # =========================
-
-        sample_actual = (
-            st.session_state.prediction_history[["Province", "Forecast_Month"]]
-            .drop_duplicates()
-            .rename(columns={"Forecast_Month": "Date"})
-            .sort_values(["Province", "Date"])
-            .reset_index(drop=True)
-        )
-
-        sample_actual["Actual_Load_kWh"] = ""
-        sample_actual = sample_actual[["Province", "Date", "Actual_Load_kWh"]]
-
-        # Keep the generated sample data for the downloadable template,
-        # but do not render the large preview table in the normal workflow.
-
-        # =========================
-        # Download Template
-        # =========================
-        from io import BytesIO
-
-        buffer = BytesIO()
-
-        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-            sample_actual.to_excel(writer, index=False)
-
-        # =========================
-        # Upload Actual
-        # =========================
-        actual_file = st.file_uploader(
-            "อัปโหลดไฟล์ Actual Excel (.xlsx)",
-            type=["xlsx"],
-            help="ต้องมี Province, Date, Actual_Load_kWh",
-            key="actual_file_upload"
-        )
-
-        st.download_button(
-            label="⬇️ Download Template Actual Excel",
-            data=buffer.getvalue(),
-            file_name="Actual_Load_Template.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-
-        if actual_file is not None:
+            historical = st.session_state.prediction_history
+            if not historical.empty and "Run_ID" in historical:
+                historical = historical.loc[historical["Run_ID"].isna()]
+            sources = [historical] if not historical.empty else []
             try:
-                actual_df = pd.read_excel(actual_file)
-                merged_df, accuracy_summary, comparison_df = calculate_method_accuracy(
-                    st.session_state.prediction_history,
-                    actual_df,
+                sources += [read_run(saved_by_name[name]) for name in prior]
+                if not selected_run.empty:
+                    sources.append(selected_run)
+                series = annual_series(
+                    data, pd.concat(sources, ignore_index=True) if sources else pd.DataFrame(),
+                    chart_province, chart_year,
                 )
-                st.session_state.ai_accuracy_summary_df = accuracy_summary
-                st.session_state.ai_comparison_df = comparison_df
-                st.success("✅ คำนวณ Method-aware Accuracy สำเร็จ")
-                st.dataframe(merged_df, use_container_width=True, height=650)
-                if not accuracy_summary.empty:
-                    st.subheader("AI Comparison Summary")
-                    st.dataframe(accuracy_summary, use_container_width=True, hide_index=True)
-                if not comparison_df.empty:
-                    st.subheader("AI Comparison by Province")
-                    st.dataframe(comparison_df, use_container_width=True, hide_index=True)
+                # Separate contiguous segments so a missing month breaks a line.
+                points = series.melt(ignore_index=False, var_name="Series", value_name="kWh")
+                points["Segment"] = points["kWh"].isna().groupby(points["Series"]).cumsum()
+                chart = alt.Chart(points.dropna(subset=["kWh"]).reset_index()).mark_line(
+                    point=True
+                ).encode(
+                    x=alt.X("Month:O", title="เดือน", scale=alt.Scale(domain=series.index.tolist())),
+                    y=alt.Y("kWh:Q", title="การใช้ไฟฟ้า (kWh)"),
+                    color=alt.Color("Series:N", scale=alt.Scale(domain=series.columns.tolist())),
+                    detail="Segment:N",
+                    tooltip=["Month:N", "Series:N", alt.Tooltip("kWh:Q", format=",.0f")],
+                )
+                st.altair_chart(chart, width="stretch")
+            except Exception as exc:
+                st.error(f"แสดงกราฟไม่ได้: {exc}")
 
-                if st.button("💾 Save Accuracy History"):
-                    combined_accuracy = pd.concat(
-                        [st.session_state.accuracy_history, merged_df],
+
+with tab_accuracy:
+    render_section_header(
+        "Accuracy Test",
+        "เลือกรอบพยากรณ์ที่บันทึกไว้ แล้วอัปโหลดค่าจริงจาก Energy e-Report",
+    )
+    import_run = st.file_uploader("นำเข้าผลพยากรณ์ CSV", type=["csv"], key="accuracy_run_upload")
+    archived = st.selectbox("รอบพยากรณ์สำหรับตรวจสอบ", [None, *saved_by_name],
+                            format_func=lambda name: name or "เลือกรอบที่บันทึกไว้",
+                            key="accuracy_saved_run")
+    accuracy_run = pd.DataFrame()
+    try:
+        if import_run is not None:
+            accuracy_run = read_run(import_run)
+        elif archived:
+            accuracy_run = read_run(saved_by_name[archived])
+        elif not st.session_state.prediction_history.empty:
+            accuracy_run = st.session_state.prediction_history
+            if "Run_ID" in accuracy_run:
+                accuracy_run = accuracy_run.loc[accuracy_run["Run_ID"].isna()]
+    except Exception as exc:
+        st.error(f"เปิดผลพยากรณ์ไม่ได้: {exc}")
+
+    if accuracy_run.empty:
+        st.info("เลือกรอบพยากรณ์ หรืออัปโหลด CSV ที่ดาวน์โหลดจากแอป")
+    else:
+        sample = accuracy_run[["Province", "Forecast_Month"]].drop_duplicates().rename(
+            columns={"Forecast_Month": "Date"}
+        ).assign(Actual_Load_kWh="")
+        st.download_button(
+            "ดาวน์โหลดแม่แบบค่าจริง Excel", excel_bytes({"Actual": sample}),
+            "Actual_Load_Template.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        actual_file = st.file_uploader(
+            "อัปโหลดค่าจริงจาก e-Report (.xlsx)", type=["xlsx"],
+            help="คอลัมน์ Province, Date และ Actual_Load_kWh (kWh)", key="actual_file_upload",
+        )
+        try:
+            actual = pd.read_excel(actual_file) if actual_file else sample.iloc[:0]
+            if "Actual_Load_kWh" not in actual.columns and "Load_(kWh)" in actual.columns:
+                actual = actual.rename(columns={"Load_(kWh)": "Actual_Load_kWh"})
+            merged, summary, comparison = calculate_method_accuracy(accuracy_run, actual)
+            st.session_state.ai_accuracy_summary_df = summary
+            st.session_state.ai_comparison_df = comparison
+            st.dataframe(merged, hide_index=True, height=550)
+            if not summary.empty:
+                st.subheader("ผลเปรียบเทียบเฉพาะรายการที่มีค่าจริง")
+                st.dataframe(summary, hide_index=True)
+                st.dataframe(comparison, hide_index=True)
+                if st.button("บันทึกประวัติการตรวจสอบ", key="save_accuracy_history"):
+                    history = pd.concat(
+                        [st.session_state.accuracy_history, merged.loc[merged["Error_%"].notna()]],
                         ignore_index=True,
                     )
-                    st.session_state.accuracy_history = combined_accuracy.drop_duplicates(
-                        ["Method_ID", "Province", "Forecast_Month"], keep="last"
-                    ).reset_index(drop=True)
-                    st.success("✅ บันทึก Accuracy History สำเร็จ")
-
-            except Exception as e:
-                st.error(f"❌ ตรวจ Accuracy ไม่สำเร็จ: {e}")
+                    keys = ["Run_ID", "Method_ID", "Province", "Forecast_Month"]
+                    st.session_state.accuracy_history = history.drop_duplicates(
+                        [key for key in keys if key in history], keep="last"
+                    )
+                    st.success("บันทึกประวัติการตรวจสอบแล้ว")
+                st.download_button(
+                    "ดาวน์โหลดผลตรวจสอบ CSV", merged.to_csv(index=False).encode("utf-8-sig"),
+                    "accuracy.csv", "text/csv",
+                )
+        except Exception as exc:
+            st.error(f"ตรวจ Accuracy ไม่สำเร็จ: {exc}")
 
     if not st.session_state.accuracy_history.empty:
-        st.subheader("📚 Accuracy History")
-        st.dataframe(st.session_state.accuracy_history, use_container_width=True, height=650)
+        st.subheader("ประวัติการตรวจสอบ")
+        st.dataframe(st.session_state.accuracy_history, hide_index=True)
 
 
 # =========================================

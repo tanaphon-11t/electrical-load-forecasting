@@ -20,3 +20,5 @@ Dataset_before_2026_05_06.xlsx
 *.command
 
 # Keep the production Dataset.xlsx and application image tracked.
+
+/forecast_runs/

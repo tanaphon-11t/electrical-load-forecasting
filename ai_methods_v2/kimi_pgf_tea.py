@@ -159,7 +159,7 @@ def train(
     df_ols = df.dropna(subset=['detrended', 'CDD'])
     
     # Create month dummies (reference = December)
-    month_dummies = pd.get_dummies(df_ols['Month_Num'], prefix='month', drop_first=False)
+    month_dummies = pd.get_dummies(df_ols['Month_Num'], prefix='month', drop_first=False, dtype=float)
     month_dummies = month_dummies.drop(columns=['month_12'], errors='ignore')  # reference
     
     X = pd.concat([month_dummies, df_ols[['CDD']]], axis=1)
@@ -256,7 +256,9 @@ def predict(
     artifact: PGFTEAArtifact,
     province_history: pd.DataFrame,
     next_temperature: float,
-    optional_exogenous: Optional[Dict[str, Any]] = None
+    optional_exogenous: Optional[Dict[str, Any]] = None,
+    *,
+    forecast_origin: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
     """
     Predict one-month-ahead load.
@@ -284,13 +286,11 @@ def predict(
     """
     config = artifact.config
     
-    # Determine next month
-    next_month = artifact.last_month + 1
-    next_year = artifact.last_year
-    if next_month > 12:
-        next_month = 1
-        next_year += 1
-    
+    cutoff = pd.Timestamp(artifact.last_year, artifact.last_month, 1)
+    origin = cutoff if forecast_origin is None else forecast_origin
+    target = origin + pd.DateOffset(months=1)
+    next_month, next_year = target.month, target.year
+
     # --- Component 1: Seasonal Baseline ---
     seasonal = artifact.seasonal_baseline.get(next_month, 0.0)
     
@@ -301,6 +301,26 @@ def predict(
     
     # --- Component 3: Recent Level Adjustment ---
     recent_adj = artifact.recent_level
+    last_load = artifact.last_load
+    if origin > cutoff:
+        dates = pd.to_datetime(province_history["Date"])
+        prior_forecasts = province_history.loc[dates.between(cutoff, origin, inclusive="right")]
+        # Extend the fitted exponential residual average with this method's forecasts.
+        decay = np.exp(-artifact.best_alpha)
+        weights = decay ** np.arange(len(prior_forecasts) - 1, -1, -1)
+        history_count = int((dates <= cutoff).sum())
+        historical_weight = (1 - decay ** history_count) / (1 - decay)
+        historical_weight *= decay ** len(prior_forecasts)
+        structural = (
+            prior_forecasts["Month_Num"].map(artifact.seasonal_baseline)
+            + artifact.beta0
+            + artifact.beta1 * (prior_forecasts["Temperature_C"] - config.t_base_cdd).clip(lower=0)
+        )
+        residuals = prior_forecasts["Load_(kWh)"] - structural
+        recent_adj = (recent_adj * historical_weight + np.dot(weights, residuals)) / (
+            historical_weight + weights.sum()
+        )
+        last_load = prior_forecasts["Load_(kWh)"].iloc[-1]
     
     # --- Component 4: Coverage Adjustment (if available) ---
     coverage_adj = 0.0
@@ -311,7 +331,7 @@ def predict(
         if optional_exogenous and 'expected_num_agencies_next' in optional_exogenous:
             expected_next = optional_exogenous['expected_num_agencies_next']
             if expected_agencies > 0:
-                coverage_adj = (artifact.last_load / expected_agencies) * (expected_next - expected_agencies)
+                coverage_adj = (last_load / expected_agencies) * (expected_next - expected_agencies)
         else:
             warnings.append("Coverage adjustment enabled but expected_num_agencies_next not provided")
     
@@ -421,25 +441,30 @@ class KimiPGFTEA(ForecastMethod):
         cutoff = pd.Timestamp(kwargs.get("train_cutoff", province_history["Date"].max()))
         history = _prepare_history(province_history, cutoff)
         model = train(history, cutoff, kwargs.get("optional_exogenous"))
-        return {
+        result = {
             "method_id": METHOD_ID,
             "method_name": METHOD_NAME,
             "province": model.province,
             "train_cutoff": pd.Timestamp(history["Date"].iloc[-1]),
             "model": model,
-            "metrics": _validation_metrics(history),
-            "validation_method": "expanding_window_latest_12",
         }
+        if kwargs.get("include_validation", True):
+            result["metrics"] = _validation_metrics(history)
+            result["validation_method"] = "expanding_window_latest_12"
+        return result
+
 
     def predict(self, artifact, province_history: pd.DataFrame, **kwargs) -> pd.DataFrame:
         if artifact.get("method_id") != METHOD_ID:
             raise ValueError("Artifact does not belong to PGF-TEA")
-        history = _prepare_history(province_history, artifact["train_cutoff"])
+        origin = pd.Timestamp(kwargs.get("forecast_origin", artifact["train_cutoff"]))
+        history = _prepare_history(province_history, origin)
         next_temperature = float(kwargs["next_temperature"])
         result = predict(
-            artifact["model"], history, next_temperature, kwargs.get("optional_exogenous")
+            artifact["model"], history, next_temperature, kwargs.get("optional_exogenous"),
+            forecast_origin=origin,
         )
-        forecast_month = pd.Timestamp(artifact["train_cutoff"]) + pd.DateOffset(months=1)
+        forecast_month = origin + pd.DateOffset(months=1)
         return pd.DataFrame([{
             "Method_ID": METHOD_ID,
             "Method_Name": METHOD_NAME,
