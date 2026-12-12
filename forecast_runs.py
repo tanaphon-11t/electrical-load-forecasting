@@ -96,11 +96,10 @@ def forecast_year(data, year, provinces, progress=None):
         raise ValueError("ข้อมูลจริงซ้ำในจังหวัดและเดือนเดียวกัน")
     counts = actual.groupby("Date")["Province"].nunique()
     complete = counts.index[counts.eq(len(provinces))]
-    if year == 2026 and limit.to_timestamp() not in complete:
-        raise ValueError("ปี 2026 ต้องมีค่าจริงและอุณหภูมิเดือนกันยายนครบ 19 จังหวัด")
     if complete.empty:
         raise ValueError("ไม่พบเดือนที่มีข้อมูลจริงครบ 19 จังหวัด")
     last_actual = complete.max().to_period("M")
+    actual = actual.loc[actual["Date"].isin(complete)]
 
     # CARR-1M requires at least 48 months. Only start fits with enough
     # observations for every province, so a month is never exported partially.
@@ -110,14 +109,22 @@ def forecast_year(data, year, provinces, progress=None):
     if minimum_history.isna().any():
         raise ValueError("ต้องมีข้อมูลย้อนหลังอย่างน้อย 48 เดือนสำหรับทุกจังหวัด")
     eligible = set(complete[complete >= minimum_history.max()].to_period("M"))
-    jobs = [(month - 1, month, "Walk-forward") for month in months
-            if month <= last_actual and month - 1 in eligible]
-    if months[-1] > last_actual and last_actual in eligible:
-        jobs.append((last_actual, months[-1], "Recursive"))
+    # Group targets that share an origin. A missing month uses the previous
+    # complete origin until a newer complete observation becomes available.
+    jobs = {}
+    origins = iter(sorted(eligible))
+    next_origin = next(origins, None)
+    origin = None
+    for month in months:
+        while next_origin is not None and next_origin < month:
+            origin = next_origin
+            next_origin = next(origins, None)
+        if origin is not None:
+            jobs[origin] = month
 
     rows = []
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for step, (origin, end, kind) in enumerate(jobs, start=1):
+        for step, (origin, end) in enumerate(jobs.items(), start=1):
             cutoff = origin.to_timestamp()
             history = actual.loc[actual["Date"].le(cutoff)]
             by_province = {p: frame.copy() for p, frame in history.groupby("Province")}
@@ -142,9 +149,10 @@ def forecast_year(data, year, provinces, progress=None):
                 for province in provinces
             }
             batch = forecast_range(history, artifacts, methods, provinces, end, temperatures)
-            rows.append(batch.loc[batch["Forecast_Month"].ge(str(months[0]))].assign(
-                Forecast_Type=kind,
-            ))
+            walk_forward = batch["Horizon_Months"].eq(1) & batch["Forecast_Month"].le(str(last_actual))
+            rows.append(batch.assign(Forecast_Type=np.where(
+                walk_forward, "Walk-forward", "Recursive",
+            )).loc[batch["Forecast_Month"].ge(str(months[0]))])
             if progress is not None:
                 progress(step, len(jobs), str(end))
 

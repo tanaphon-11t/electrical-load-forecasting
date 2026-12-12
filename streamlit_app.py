@@ -65,7 +65,6 @@ from forecast_runs import (
     forecast_year,
     historical_temperature,
     read_run,
-    save_run,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -1602,6 +1601,7 @@ with tab_upload:
                 st.session_state.all_results = None
                 st.session_state.summary_df = None
                 st.session_state.prediction_history = pd.DataFrame()
+                st.session_state.pop("current_forecast", None)
                 st.session_state.accuracy_history = pd.DataFrame()
                 st.session_state.ai_method_results = {}
                 st.session_state.ai_training_results_df = pd.DataFrame()
@@ -1849,6 +1849,7 @@ with tab_update:
                 combined_df.to_excel(dataset_path, index=False)
 
                 st.session_state.df = combined_df
+                st.session_state.pop("current_forecast", None)
                 st.session_state.update_input_df = pd.DataFrame()
 
                 st.success(f"✅ บันทึกข้อมูลเข้า {dataset_path.name} สำเร็จ")
@@ -2336,8 +2337,9 @@ with tab_predict:
             st.caption("19 จังหวัด × 3 วิธี × 12 เดือน = 684 รายการเมื่อสร้างได้ครบทั้งปี")
             st.caption("ใช้อุณหภูมิประมาณการจากข้อมูลในอดีตที่มี ณ เดือนตัดข้อมูลของแต่ละรอบ")
             if year == 2026:
-                st.caption("ตัดข้อมูลจริงที่กันยายน 2026 และพยากรณ์ต่อเนื่อง ต.ค.–ธ.ค. รวม 171 รายการ")
+                st.caption("ใช้ค่าจริงได้ถึงกันยายน 2026 หากข้อมูลครบถึงเดือนก่อนหน้า จะเริ่มพยากรณ์ต่อเนื่องจากเดือนนั้น")
             if st.button("พยากรณ์ ม.ค.–ธ.ค.", key="run_annual_forecast", type="primary"):
+                st.session_state.pop("current_forecast", None)
                 progress = st.progress(0.0, text="กำลังฝึกโมเดลและพยากรณ์รายเดือน")
                 try:
                     predictions = forecast_year(
@@ -2346,10 +2348,13 @@ with tab_predict:
                             step / total, text=f"สร้างผลถึง {month} ({step}/{total})",
                         ),
                     )
-                    path = save_run(FORECAST_RUN_DIR, predictions)
-                    st.session_state["latest_forecast_run"] = path.name
+                    st.session_state["current_forecast"] = (mode, year, predictions)
                     months_created = predictions["Forecast_Month"].nunique()
-                    st.success(f"บันทึกผล {months_created}/12 เดือน รวม {len(predictions)} รายการ")
+                    st.success(f"พยากรณ์เสร็จ {months_created}/12 เดือน รวม {len(predictions)} รายการ")
+                    tail = predictions["Forecast_Type"].eq("Recursive")
+                    if tail.any():
+                        last_cutoff = predictions.loc[tail, "Train_Cutoff"].max()
+                        st.info(f"เดือนตัดข้อมูลจริงสำหรับพยากรณ์ต่อเนื่องถึงสิ้นปี {last_cutoff:%Y-%m}")
                     if months_created < 12:
                         expected = pd.period_range(f"{year}-01", f"{year}-12", freq="M").astype(str)
                         missing = expected.difference(predictions["Forecast_Month"])
@@ -2458,6 +2463,7 @@ with tab_predict:
                 )
                 st.caption("ค่าอุณหภูมิที่แก้ในตารางจะถูกบันทึกว่าระบุโดยผู้ใช้")
                 if st.button("🔮 Forecast Selected AI Methods", key="predict_ai_methods"):
+                    st.session_state.pop("current_forecast", None)
                     temperatures = {
                         (row.Province, row.Forecast_Month): (
                             row.Temperature_C,
@@ -2470,12 +2476,8 @@ with tab_predict:
                         st.session_state.df, ai_store, selected_ai_methods,
                         selected_ai_provinces, end_month, temperatures,
                     )
-                    path = save_run(FORECAST_RUN_DIR, predictions)
-                    st.session_state["latest_forecast_run"] = path.name
-                    st.session_state.prediction_history = merge_prediction_history(
-                        st.session_state.prediction_history, predictions,
-                    )
-                    st.success(f"บันทึกผลพยากรณ์ {len(predictions)} รายการแล้ว")
+                    st.session_state["current_forecast"] = (mode, None, predictions)
+                    st.success(f"พยากรณ์เสร็จ {len(predictions)} รายการ")
             except Exception as exc:
                 st.error(f"AI Forecast ไม่สำเร็จ: {exc}")
     elif st.session_state.df is not None:
@@ -2743,30 +2745,28 @@ with tab_predict, st.container():
         if not st.session_state.prediction_history.empty:
             st.subheader("📌 ประวัติการ Predict")
             st.dataframe(st.session_state.prediction_history, use_container_width=True, height=550)
-# Saved runs and annual chart
+# Current result stays in this browser session and can be downloaded.
 with tab_predict:
-    saved_paths = sorted(FORECAST_RUN_DIR.glob("forecast-*.csv"),
-                         key=lambda path: path.stat().st_mtime, reverse=True)
-    saved_by_name = {path.name: path for path in saved_paths}
-    selected_run = pd.DataFrame()
-    active_archive = None
-    if saved_paths:
-        with st.expander("รอบพยากรณ์ที่บันทึกไว้", expanded=False):
-            names = list(saved_by_name)
-            preferred = st.session_state.get("latest_forecast_run", names[0])
-            active_archive = st.selectbox(
-                "รอบพยากรณ์ที่บันทึกไว้", names,
-                index=names.index(preferred) if preferred in names else 0,
-                key=f"forecast_archive_{preferred}",
-            )
-            try:
-                path = saved_by_name[active_archive]
-                selected_run = read_run(path)
-                st.dataframe(selected_run, hide_index=True)
-                st.download_button("ดาวน์โหลดผลพยากรณ์ CSV", path.read_bytes(), file_name=path.name,
-                                   mime="text/csv", key="forecast_run_download")
-            except Exception as exc:
-                st.error(f"เปิดรอบพยากรณ์ไม่ได้: {exc}")
+    previous_mode, result_year, selected_run = st.session_state.get(
+        "current_forecast", (None, None, pd.DataFrame())
+    )
+    if previous_mode != mode or (
+        result_year is not None and result_year != st.session_state.get("annual_forecast_year")
+    ):
+        selected_run = pd.DataFrame()
+
+    if not selected_run.empty:
+        st.caption("ผลรอบปัจจุบัน · ดาวน์โหลด CSV หากต้องการเก็บไว้")
+        first = selected_run["Forecast_Month"].min()
+        last = selected_run["Forecast_Month"].max()
+        run_id = selected_run["Run_ID"].iat[0]
+        st.download_button(
+            "ดาวน์โหลดผลพยากรณ์ CSV",
+            selected_run.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"forecast-{first}_to_{last}_{run_id}.csv",
+            mime="text/csv",
+            key="forecast_run_download",
+        )
 
     data = st.session_state.df
     if data is not None or not selected_run.empty:
@@ -2781,22 +2781,9 @@ with tab_predict:
             provinces.update(data["Province"])
         if provinces:
             chart_province = st.selectbox("จังหวัดในกราฟ", sorted(provinces))
-            prior = st.multiselect(
-                "รอบพยากรณ์เดิมสำหรับกราฟ",
-                [name for name in saved_by_name if name != active_archive],
-                help="หากเดือนเดียวกันมีหลายรอบ กราฟใช้รอบที่เลือกแสดงด้านบนก่อน",
-            )
-            historical = st.session_state.prediction_history
-            if not historical.empty and "Run_ID" in historical:
-                historical = historical.loc[historical["Run_ID"].isna()]
-            sources = [historical] if not historical.empty else []
             try:
-                sources += [read_run(saved_by_name[name]) for name in prior]
-                if not selected_run.empty:
-                    sources.append(selected_run)
                 series = annual_series(
-                    data, pd.concat(sources, ignore_index=True) if sources else pd.DataFrame(),
-                    chart_province, chart_year,
+                    data, selected_run, chart_province, chart_year,
                 ).rename(columns={
                     method_class.method_name: AI_METHOD_LABELS[method_id]
                     for method_id, method_class in METHOD_REGISTRY.items()
@@ -2819,6 +2806,8 @@ with tab_predict:
 
 
 with tab_accuracy:
+    saved_paths = sorted(FORECAST_RUN_DIR.glob("forecast-*.csv"), reverse=True)
+    saved_by_name = {path.name: path for path in saved_paths}
     render_section_header(
         "Accuracy Test",
         "เลือกรอบพยากรณ์ที่บันทึกไว้ แล้วอัปโหลดค่าจริงจาก Energy e-Report",
