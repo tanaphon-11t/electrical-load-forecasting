@@ -2770,7 +2770,10 @@ with tab_predict:
                 series = annual_series(
                     data, pd.concat(sources, ignore_index=True) if sources else pd.DataFrame(),
                     chart_province, chart_year,
-                )
+                ).rename(columns={
+                    method_class.method_name: AI_METHOD_LABELS[method_id]
+                    for method_id, method_class in METHOD_REGISTRY.items()
+                })
                 # Separate contiguous segments so a missing month breaks a line.
                 points = series.melt(ignore_index=False, var_name="Series", value_name="kWh")
                 points["Segment"] = points["kWh"].isna().groupby(points["Series"]).cumsum()
