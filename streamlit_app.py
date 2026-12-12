@@ -2403,27 +2403,53 @@ with tab_predict:
                             "Province": province, "Forecast_Month": str(month),
                             "Temperature_C": temp, "Temperature_Source": source,
                         })
-                if st.checkbox("ใช้อุณหภูมิ NASA POWER (ถ้ามี)"):
-                    signature = (
-                        st.session_state.get("uploaded_file_hash"), cutoff, end_month,
-                        tuple(selected_ai_provinces),
-                    )
-                    if st.button("ดึงอุณหภูมิ NASA POWER"):
-                        automatic = {}
-                        for month in targets:
+                st.caption(
+                    "ค่าเริ่มต้นใช้อุณหภูมิย้อนหลัง หากต้องการใช้ข้อมูล NASA POWER "
+                    "ของเดือนเป้าหมาย ให้กดปุ่มด้านล่างก่อนพยากรณ์"
+                )
+                signature = (
+                    st.session_state.get("uploaded_file_hash"), cutoff, end_month,
+                    tuple(selected_ai_provinces),
+                )
+                current = pd.Timestamp.now(tz="Asia/Bangkok").tz_localize(None).to_period("M")
+                available_targets = [month for month in targets if month <= current]
+                if st.button("ดึงอุณหภูมิ NASA POWER", key="fetch_monthly_nasa",
+                             disabled=not available_targets):
+                    automatic = {}
+                    with st.spinner("กำลังดึงอุณหภูมิจาก NASA POWER…"):
+                        for month in available_targets:
                             values = get_all_automatic_temperatures(
                                 history, selected_ai_provinces, month.to_timestamp()
                             )
                             automatic.update({(p, str(month)): value for p, value in values.items()})
-                        st.session_state["ai_nasa_temperatures"] = signature, automatic
-                    cached_signature, automatic = st.session_state.get(
-                        "ai_nasa_temperatures", (None, {})
+                    st.session_state["ai_nasa_temperatures"] = signature, automatic
+
+                cached_signature, automatic = st.session_state.get(
+                    "ai_nasa_temperatures", (None, {})
+                )
+                if cached_signature == signature:
+                    nasa_count = 0
+                    for row in temperature_rows:
+                        key = row["Province"], row["Forecast_Month"]
+                        result = automatic.get(key)
+                        if result is not None and result[1] == "NASA POWER":
+                            row.update(
+                                Temperature_C=result[0],
+                                Temperature_Source="NASA POWER T2M (available days 1–28)",
+                            )
+                            nasa_count += 1
+                    estimated_count = len(temperature_rows) - nasa_count
+                    st.info(
+                        f"ใช้ NASA POWER {nasa_count} รายการ · ใช้ค่าประมาณย้อนหลัง "
+                        f"{estimated_count} รายการ"
                     )
-                    if cached_signature == signature:
-                        for row in temperature_rows:
-                            temperature, source = automatic[row["Province"], row["Forecast_Month"]]
-                            if source == "NASA POWER":
-                                row.update(Temperature_C=temperature, Temperature_Source="NASA POWER T2M (available days 1–28)")
+                    if len(automatic) > nasa_count:
+                        st.warning(
+                            "NASA POWER ยังไม่ส่งข้อมูลที่ใช้ได้บางรายการ "
+                            "หรือการเชื่อมต่อไม่สำเร็จ จึงใช้ค่าประมาณย้อนหลังสำหรับรายการนั้น"
+                        )
+                if len(available_targets) < len(targets):
+                    st.caption("เดือนอนาคตใช้อุณหภูมิย้อนหลัง เพราะ NASA POWER ยังไม่มีข้อมูลของเดือนนั้น")
                 baseline = pd.DataFrame(temperature_rows)
                 editor_key = hashlib.sha256(baseline.to_csv(index=False).encode()).hexdigest()[:16]
                 edited = st.data_editor(
@@ -2725,21 +2751,22 @@ with tab_predict:
     selected_run = pd.DataFrame()
     active_archive = None
     if saved_paths:
-        names = list(saved_by_name)
-        preferred = st.session_state.get("latest_forecast_run", names[0])
-        active_archive = st.selectbox(
-            "รอบพยากรณ์ที่บันทึกไว้", names,
-            index=names.index(preferred) if preferred in names else 0,
-            key=f"forecast_archive_{preferred}",
-        )
-        try:
-            path = saved_by_name[active_archive]
-            selected_run = read_run(path)
-            st.dataframe(selected_run, hide_index=True)
-            st.download_button("ดาวน์โหลดผลพยากรณ์ CSV", path.read_bytes(), file_name=path.name,
-                               mime="text/csv", key="forecast_run_download")
-        except Exception as exc:
-            st.error(f"เปิดรอบพยากรณ์ไม่ได้: {exc}")
+        with st.expander("รอบพยากรณ์ที่บันทึกไว้", expanded=False):
+            names = list(saved_by_name)
+            preferred = st.session_state.get("latest_forecast_run", names[0])
+            active_archive = st.selectbox(
+                "รอบพยากรณ์ที่บันทึกไว้", names,
+                index=names.index(preferred) if preferred in names else 0,
+                key=f"forecast_archive_{preferred}",
+            )
+            try:
+                path = saved_by_name[active_archive]
+                selected_run = read_run(path)
+                st.dataframe(selected_run, hide_index=True)
+                st.download_button("ดาวน์โหลดผลพยากรณ์ CSV", path.read_bytes(), file_name=path.name,
+                                   mime="text/csv", key="forecast_run_download")
+            except Exception as exc:
+                st.error(f"เปิดรอบพยากรณ์ไม่ได้: {exc}")
 
     data = st.session_state.df
     if data is not None or not selected_run.empty:
