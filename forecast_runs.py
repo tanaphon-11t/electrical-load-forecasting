@@ -205,22 +205,30 @@ def save_run(directory, frame):
     return path
 
 
-def annual_series(actual, predictions, province, year):
-    """Return all calendar months, keeping gaps in each independent series."""
+def annual_series(actual, predictions, province, year, *, aggregate_provinces=None):
+    """Return monthly values for one province, or complete study-area totals."""
     months = pd.period_range(f"{year}-01", f"{year}-12", freq="M").astype(str)
     chart = pd.DataFrame(index=pd.Index(months, name="Month"))
+
+    def monthly_values(rows, month_col, value_col):
+        if aggregate_provinces is None:
+            selected = rows.loc[rows["Province"].eq(province)]
+            return selected.drop_duplicates(month_col, keep="last").set_index(month_col)[value_col]
+
+        selected = rows.loc[rows["Province"].isin(aggregate_provinces)]
+        values = selected.drop_duplicates(["Province", month_col], keep="last").copy()
+        values[value_col] = values[value_col].where(np.isfinite(values[value_col]))
+        return values.groupby(month_col)[value_col].sum(min_count=len(aggregate_provinces))
+
     if actual is not None:
-        rows = actual.loc[actual["Province"].eq(province)].copy()
-        rows["Month"] = rows["Date"].dt.strftime("%Y-%m")
-        chart["Actual"] = rows.drop_duplicates("Month", keep="last").set_index("Month")["Load_(kWh)"]
+        rows = actual.assign(Month=actual["Date"].dt.strftime("%Y-%m"))
+        chart["Actual"] = monthly_values(rows, "Month", "Load_(kWh)")
     else:
         chart["Actual"] = np.nan
     for method, cls in METHOD_REGISTRY.items():
         if predictions.empty:
             chart[cls.method_name] = np.nan
             continue
-        rows = predictions.loc[predictions["Province"].eq(province) & predictions["Method_ID"].eq(method)]
-        chart[cls.method_name] = rows.drop_duplicates("Forecast_Month", keep="last").set_index(
-            "Forecast_Month"
-        )["Predicted_Load_kWh"]
+        rows = predictions.loc[predictions["Method_ID"].eq(method)]
+        chart[cls.method_name] = monthly_values(rows, "Forecast_Month", "Predicted_Load_kWh")
     return chart

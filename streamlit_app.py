@@ -2780,10 +2780,16 @@ with tab_predict:
         if data is not None:
             provinces.update(data["Province"])
         if provinces:
-            chart_province = st.selectbox("จังหวัดในกราฟ", sorted(provinces))
+            chart_province = st.selectbox(
+                "จังหวัดในกราฟ", [*sorted(provinces), None],
+                format_func=lambda province: province if province is not None else "รวม 19 จังหวัด",
+            )
+            if chart_province is None:
+                st.caption("รวมค่า kWh รายเดือนสำหรับแต่ละเส้น เดือนที่มีข้อมูลไม่ครบ 19 จังหวัดจะแสดงเป็นช่องว่าง")
             try:
                 series = annual_series(
                     data, selected_run, chart_province, chart_year,
+                    aggregate_provinces=PROVINCE_COORDS.keys() if chart_province is None else None,
                 ).rename(columns={
                     method_class.method_name: AI_METHOD_LABELS[method_id]
                     for method_id, method_class in METHOD_REGISTRY.items()
